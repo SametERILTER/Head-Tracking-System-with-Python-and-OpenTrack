@@ -1,16 +1,22 @@
-import cv2
-import mediapipe as mp
-import numpy as np
+import math
 import socket
 import struct
 import time
+
+import cv2
+import mediapipe as mp
+import numpy as np
 
 # OpenTrack UDP settings
 OPENTRACK_IP = "127.0.0.1"
 OPENTRACK_PORT = 4242
 
+# One-Euro Filter parameters (adaptive jitter vs. latency smoothing)
+# Lower min_cutoff -> less jitter at rest; higher beta -> less lag on fast turns
+ONE_EURO_MIN_CUTOFF = 1.0
+ONE_EURO_BETA = 0.05
+ONE_EURO_D_CUTOFF = 1.0
 
-SMOOTHING = 0.20
 YAW_SENSITIVITY = 3.5
 
 INVERT_YAW = True     
@@ -53,20 +59,57 @@ model_points = np.array([
 ], dtype=np.float64)
 LANDMARK_INDICES = [4, 152, 33, 263, 61, 291]
 
-smoothed_yaw = 0.0
-smoothed_pitch = 0.0
-smoothed_roll = 0.0
-smoothed_x = 0.0
-smoothed_y = 0.0
-smoothed_z = 0.0
-first_frame = True
+class OneEuroFilter:
+    """Adaptive speed-based low-pass filter (Casiez et al., CHI 2012)."""
 
-offset_yaw = 0.0
-offset_pitch = 0.0
-offset_roll = 0.0
-offset_x = 0.0
-offset_y = 0.0
-offset_z = 0.0
+    def __init__(self, min_cutoff=1.0, beta=0.05, d_cutoff=1.0):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self._x_prev = None
+        self._dx_prev = 0.0
+        self._t_prev = None
+
+    @staticmethod
+    def _smoothing_factor(dt, cutoff):
+        r = 2.0 * math.pi * cutoff * dt
+        return r / (r + 1.0)
+
+    def __call__(self, x, t):
+        if self._t_prev is None:
+            self._x_prev = float(x)
+            self._dx_prev = 0.0
+            self._t_prev = float(t)
+            return self._x_prev
+
+        dt = max(float(t) - self._t_prev, 1e-6)
+        self._t_prev = float(t)
+
+        # Estimate and smooth velocity (derivative)
+        dx = (float(x) - self._x_prev) / dt
+        a_d = self._smoothing_factor(dt, self.d_cutoff)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+
+        # Adapt cutoff frequency based on current speed
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._smoothing_factor(dt, cutoff)
+        x_hat = a * float(x) + (1.0 - a) * self._x_prev
+
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        return x_hat
+
+
+AXES = ("yaw", "pitch", "roll", "x", "y", "z")
+pose_filters = {
+    axis: OneEuroFilter(
+        min_cutoff=ONE_EURO_MIN_CUTOFF,
+        beta=ONE_EURO_BETA,
+        d_cutoff=ONE_EURO_D_CUTOFF,
+    )
+    for axis in AXES
+}
+offsets = {axis: 0.0 for axis in AXES}
 should_calibrate = False
 
 cap = cv2.VideoCapture(0)
@@ -125,45 +168,32 @@ while cap.isOpened():
 
             angles, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
 
-            raw_pitch = angles[0]
-            raw_yaw = angles[1]
-            raw_roll = angles[2]
+            raw_pose = {
+                "pitch": angles[0],
+                "yaw": angles[1],
+                "roll": angles[2],
+                "x": tvec[0][0],
+                "y": -tvec[1][0],
+                "z": tvec[2][0],
+            }
 
-            raw_x = tvec[0][0]
-            raw_y = -tvec[1][0]  
-            raw_z = tvec[2][0]
-            if first_frame:
-                smoothed_yaw = raw_yaw
-                smoothed_pitch = raw_pitch
-                smoothed_roll = raw_roll
-                smoothed_x = raw_x
-                smoothed_y = raw_y
-                smoothed_z = raw_z
-                first_frame = False
-            else:
-                smoothed_yaw = SMOOTHING * raw_yaw + (1 - SMOOTHING) * smoothed_yaw
-                smoothed_pitch = SMOOTHING * raw_pitch + (1 - SMOOTHING) * smoothed_pitch
-                smoothed_roll = SMOOTHING * raw_roll + (1 - SMOOTHING) * smoothed_roll
-                smoothed_x = SMOOTHING * raw_x + (1 - SMOOTHING) * smoothed_x
-                smoothed_y = SMOOTHING * raw_y + (1 - SMOOTHING) * smoothed_y
-                smoothed_z = SMOOTHING * raw_z + (1 - SMOOTHING) * smoothed_z
+            now = time.perf_counter()
+            smoothed = {
+                axis: pose_filters[axis](raw_pose[axis], now)
+                for axis in AXES
+            }
 
             if should_calibrate:
-                offset_yaw = smoothed_yaw
-                offset_pitch = smoothed_pitch
-                offset_roll = smoothed_roll
-                offset_x = smoothed_x
-                offset_y = smoothed_y
-                offset_z = smoothed_z
+                offsets = dict(smoothed)
                 should_calibrate = False
                 print("Head position reset!")
 
-            cal_yaw = smoothed_yaw - offset_yaw
-            cal_pitch = smoothed_pitch - offset_pitch
-            cal_roll = smoothed_roll - offset_roll
-            cal_x = smoothed_x - offset_x
-            cal_y = smoothed_y - offset_y
-            cal_z = smoothed_z - offset_z
+            cal_yaw = smoothed["yaw"] - offsets["yaw"]
+            cal_pitch = smoothed["pitch"] - offsets["pitch"]
+            cal_roll = smoothed["roll"] - offsets["roll"]
+            cal_x = smoothed["x"] - offsets["x"]
+            cal_y = smoothed["y"] - offsets["y"]
+            cal_z = smoothed["z"] - offsets["z"]
 
             final_yaw = -cal_yaw if INVERT_YAW else cal_yaw
             if not MAP_YAW_SENSITIVE:
