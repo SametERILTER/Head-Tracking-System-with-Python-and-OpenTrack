@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/cce9e6d1-c430-49ef-9c5a-1e3ff1aee582
+
 # HeadTrack Studio: Low-Latency Vision-Based 6-DoF Head & Eye Gaze Tracker
 
 HeadTrack Studio is a real-time, vision-based **6-DoF head tracking and hybrid eye-gaze** system built with Python, OpenCV, MediaPipe Face Mesh, and DearPyGui. It estimates 3D head pose (`Yaw, Pitch, Roll, X, Y, Z`) and horizontal eye gaze from a standard webcam, filters motion with an adaptive **One-Euro Filter**, and streams smooth telemetry directly to simulation games via **Direct FreeTrack 2.0 Shared Memory** (no OpenTrack required) or **OpenTrack UDP**.
