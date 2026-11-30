@@ -1,0 +1,32 @@
+{
+  "name": "Default",
+  "min_cutoff": 1.0,
+  "beta": 0.05,
+  "d_cutoff": 1.0,
+  "use_response_curve": true,
+  "deadzone": 0.8,
+  "yaw_limit": 10.0,
+  "max_yaw_angle": 80.0,
+  "curve_exponent": 1.6,
+  "yaw_sensitivity": 3.5,
+  "opentrack_ip": "127.0.0.1",
+  "opentrack_port": 4242,
+  "show_landmarks": true,
+  "show_axes": true,
+  "axes_enabled": {
+    "yaw": true,
+    "pitch": false,
+    "roll": false,
+    "x": false,
+    "y": false,
+    "z": false
+  },
+  "axes_inverted": {
+    "yaw": true,
+    "pitch": false,
+    "roll": false,
+    "x": true,
+    "y": false,
+    "z": false
+  }
+}

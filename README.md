@@ -1,14 +1,20 @@
-# HeadTrack: Vision-Based Head Tracking System for Games
+# HeadTrack Studio: Low-Latency Vision-Based 6-DoF Head & Eye Gaze Tracker
 
-HeadTrack is a real-time, vision-based head tracking application built with Python, OpenCV, and MediaPipe Face Mesh. It estimates 3D head pose (rotation and translation) in real time from a standard webcam and streams telemetry data over UDP to OpenTrack.
+HeadTrack Studio is a real-time, vision-based **6-DoF head tracking and hybrid eye-gaze** system built with Python, OpenCV, MediaPipe Face Mesh, and DearPyGui. It estimates 3D head pose (`Yaw, Pitch, Roll, X, Y, Z`) and horizontal eye gaze from a standard webcam, filters motion with an adaptive **One-Euro Filter**, and streams smooth telemetry directly to simulation games via **Direct FreeTrack 2.0 Shared Memory** (no OpenTrack required) or **OpenTrack UDP**.
 
-This setup enables seamless head-tracking in simulation games without requiring dedicated IR hardware or track clips. The application has been tested and verified on **F1 2020** and **Assetto Corsa** (compatible with titles supporting OpenTrack / FreeTrack protocols).
+Tested and verified on **F1 2020** and **Assetto Corsa**.
 
 ---
 
 ## Visual Demonstration
 
-Below is the live tracker running side-by-side with OpenTrack, translating facial movements into virtual head pose in real time:
+### In-Game Racing Demo (F1 2020)
+
+<video src="screenshoots/gameplay_video.mp4" controls muted width="100%"></video>
+
+> If the inline player does not render in your browser, [watch `gameplay_video.mp4` directly](screenshoots/gameplay_video.mp4).
+
+### HeadTrack Studio & OpenTrack Integration
 
 ![HeadTrack and OpenTrack Integration](screenshoots/image.png)
 
@@ -16,65 +22,75 @@ Below is the live tracker running side-by-side with OpenTrack, translating facia
 
 ## Table of Contents
 
-- [Overview](#overview)
 - [Key Features](#key-features)
+- [Architecture](#architecture)
 - [How It Works](#how-it-works)
 - [System Requirements](#system-requirements)
 - [Installation](#installation)
-- [OpenTrack Setup](#opentrack-setup)
-- [F1 2020 Game Configuration](#f1-2020-game-configuration)
-- [Usage and Controls](#usage-and-controls)
-- [Configuration Parameters and Tuning](#configuration-parameters-and-tuning)
-- [Troubleshooting and Common Issues](#troubleshooting-and-common-issues)
+- [Usage & Hotkeys](#usage--hotkeys)
+- [Game Setup (F1 2020)](#game-setup-f1-2020)
+- [Tuning & Configuration](#tuning--configuration)
+- [Running Tests](#running-tests)
+- [Troubleshooting](#troubleshooting)
 - [License](#license)
 - [Contact](#contact)
 
 ---
 
-## Overview
+## Key Features
 
-Traditional head tracking solutions often require specialized infrared sensors, LED clips, or expensive headgear. HeadTrack leverages computer vision and 3D facial landmark estimation to extract 3D head orientation and position from an ordinary RGB webcam feed, formatting and streaming the output directly into OpenTrack via local UDP packets.
+- **Multi-Threaded Producer-Consumer Pipeline**: Dedicated camera capture thread (`CameraStream`) with drop-oldest frame semantics eliminates buffer lag, paired with a **120 Hz output interpolator** for silky-smooth motion in 60–144+ Hz games.
+- **Adaptive One-Euro Filter**: Speed-based low-pass filtering (`min_cutoff`, `beta`) eliminates micro-jitter when looking straight ahead while preserving near-zero lag on rapid head turns.
+- **Non-Linear Response Curve & Deadzone**: Continuous deadzone and configurable power-law curve (`yaw_limit`, `max_yaw_angle`, `curve_exponent`) for fine center stability and fast mirror/apex checks.
+- **Hybrid Eye Gaze Assist (Mirror Look)**: Uses MediaPipe Iris landmarks (`468`, `473`) with a gaze deadzone and **EAR Blink Freeze** (locks gaze during blinks) to subtly pan toward mirrors when glancing with your eyes.
+- **PnP Outlier & Mirror-Flip Protection**: Uses `useExtrinsicGuess=True`, positive-depth validation, and single-frame spike rejection to prevent `solvePnP` mirror-pose flips.
+- **Dual Output Protocols**:
+  - **Direct FreeTrack 2.0 Shared Memory (`FT_SharedMem`)**: Streams directly to TrackIR/FreeTrack games without launching OpenTrack (auto-detects `NPClient64.dll`).
+  - **OpenTrack UDP (`127.0.0.1:4242`)**: Streams 48-byte little-endian (`<6d`) packets to OpenTrack.
+- **GPU-Accelerated DearPyGui Dashboard**: Clean, borderless dark-gray UI with live camera + AR face mesh overlay, a real-time **3D Game Output Avatar**, per-stage **Latency Profiler (ms)**, JSON game profiles (`Default`, `F1 2020`, `Assetto Corsa`, `Flight Sim (6-DoF)`), and global hotkeys (`F9` / `F10`).
 
 ---
 
-## Key Features
+## Architecture
 
-- **Standard Webcam Compatible**: Runs on standard consumer webcams without proprietary tracking hardware or IR LEDs.
-- **Multi-Axis Tracking Support**: Tracks rotational movements (Yaw, Pitch, Roll) and positional shifts (X, Y, Z).
-- **Perspective-n-Point (PnP) Pose Estimation**: Accurately computes head rotation vectors and translation vectors using OpenCV's `solvePnP` and 3D face model points.
-- **Jitter Filtering and Smoothing**: Integrated exponential moving average (EMA) smoothing algorithm to reduce sensor noise and maintain responsive motion.
-- **One-Key Calibration**: Reset and zero the center reference point at any time during operation.
-- **Direct OpenTrack UDP Integration**: Streams binary 6-double packets compatible with OpenTrack's UDP input protocol (`127.0.0.1:4242`).
-- **Telemetry HUD and 3D Axis Projection**: Real-time display showing tracking metrics, frame rate (FPS), landmark markers, and projected 3D orientation axes.
+```text
+HeadTrack/
+├── main.py                  # Application entrypoint
+├── core/
+│   ├── tracker.py           # CameraStream, HeadTracker, 120 Hz output loop, LatencyProfiler
+│   ├── filters.py           # OneEuroFilter, PoseFilterBank, ResponseCurve
+│   ├── gaze.py              # EyeGazeEstimator (MediaPipe Iris + EAR blink freeze)
+│   └── profiles.py          # JSON TrackingProfile & ProfileManager
+├── network/
+│   ├── freetrack.py         # Direct FreeTrack 2.0 Windows Shared Memory (FT_SharedMem)
+│   └── opentrack.py         # OpenTrack UDP client (<6d binary packets)
+├── ui/
+│   ├── dashboard.py         # DearPyGui sidebar dashboard & 3D projected helmet avatar
+│   └── hotkey_tray.py       # Global hotkeys (pynput) & system tray integration (pystray)
+├── profiles/                # Saved JSON game profiles
+└── tests/
+    └── test_core.py         # Pytest unit test suite
+```
 
 ---
 
 ## How It Works
 
-The tracking pipeline processes video frames sequentially through the following stages:
-
-1. **Video Capture and Preprocessing**: Captures camera frames and converts color space from BGR to RGB.
-2. **Facial Landmark Extraction**: MediaPipe Face Mesh extracts 468 high-density facial landmark coordinates.
-3. **2D-to-3D Correspondence Matching**: Six key facial points are mapped:
-   - Nose tip (Landmark 4)
-   - Chin (Landmark 152)
-   - Left eye outer corner (Landmark 33)
-   - Right eye outer corner (Landmark 263)
-   - Left mouth corner (Landmark 61)
-   - Right mouth corner (Landmark 291)
-4. **Pose Computation (PnP)**: `cv2.solvePnP` solves for rotation vector (`rvec`) and translation vector (`tvec`) against a calibrated 3D generic facial model.
-5. **Euler Angle Decomposition**: `cv2.Rodrigues` and `cv2.RQDecomp3x3` convert rotation matrices to Yaw, Pitch, and Roll angles.
-6. **Exponential Smoothing and Zeroing**: Raw values are filtered with an adjustable smoothing coefficient and adjusted by the stored calibration offset.
-7. **UDP Packet Streaming**: Transmits a 48-byte binary packet containing six double-precision floating-point numbers (`struct.pack('dddddd', yaw, pitch, roll, x, y, z)`) to the configured OpenTrack network port.
+1. **Threaded Capture (`CameraStream`)**: Grabs frames in a background thread (`CAP_PROP_BUFFERSIZE = 1`), keeping only the newest frame and its `perf_counter()` capture timestamp.
+2. **Facial Landmark & Iris Extraction**: MediaPipe Face Mesh (`refine_landmarks=True`) extracts 478 3D landmarks per frame.
+3. **Stabilized 6-DoF Pose (`solvePnP`)**: Maps 6 facial anchor points against a 3D head model using `cv2.SOLVEPNP_ITERATIVE` with `useExtrinsicGuess=True`, depth checks, and spike rejection, then decomposes rotation via `Rodrigues` + `RQDecomp3x3`.
+4. **Adaptive Filtering & Mapping**: Applies `OneEuroFilter` per axis, subtracts `F9` calibration offsets, and maps `Yaw` through `ResponseCurve` (deadzone + non-linear power curve).
+5. **Hybrid Eye Gaze Fusion**: `EyeGazeEstimator` measures horizontal iris displacement, freezes on blinks (`EAR < 0.12`), smooths via `OneEuroFilter`, and adds a bounded `±15°` gaze assist outside the center deadzone.
+6. **High-Frequency Output**: Writes to `FT_SharedMem` at **120 Hz** (with exponential interpolation) or streams UDP packets directly to OpenTrack.
 
 ---
 
 ## System Requirements
 
-- **Operating System**: Windows 10/11, Linux, or macOS
-- **Python**: Version 3.8 to 3.12
-- **Hardware**: Standard USB webcam or integrated laptop camera (720p at 30 FPS or higher recommended)
-- **Third-Party Software**: [OpenTrack](https://github.com/opentrack/opentrack/releases) (for routing data into games)
+- **OS**: Windows 10 / 11 (Direct FreeTrack Shared Memory & global hotkeys); Linux / macOS supported with OpenTrack UDP mode.
+- **Python**: 3.10 – 3.12
+- **Hardware**: Standard USB or integrated webcam (720p @ 30+ FPS recommended).
+- **Optional**: [OpenTrack](https://github.com/opentrack/opentrack/releases) (provides `NPClient64.dll` for Direct FreeTrack or acts as a UDP bridge).
 
 ---
 
@@ -87,191 +103,82 @@ The tracking pipeline processes video frames sequentially through the following 
    ```
 
 2. **Create a Virtual Environment (Recommended)**:
-   ```bash
+   ```powershell
    python -m venv .venv
-   
-   # On Windows:
    .venv\Scripts\activate
-   
-   # On Linux/macOS:
-   source .venv/bin/activate
    ```
 
 3. **Install Dependencies**:
-   ```bash
+   ```powershell
    pip install -r requirements.txt
    ```
 
 ---
 
-## OpenTrack Setup
+## Usage & Hotkeys
 
-To route tracking data from HeadTrack into games:
+Launch the dashboard:
 
-1. Download and install [OpenTrack](https://github.com/opentrack/opentrack/releases).
-2. Launch OpenTrack and configure the following:
-   - **Input**: Select `UDP over network`
-   - Click the settings icon (wrench) next to Input and ensure the port is set to `4242`
-   - **Output**: Select `freetrack 2.0 Enhanced` (enables TrackIR emulation recognized automatically by simulation games)
-   - **Filter**: Set to `Accela`
-3. Click **Start** in OpenTrack.
-4. Run `main.py` in your terminal. The OpenTrack octopus icon will begin moving in response to your head motion.
-
----
-
-## F1 2020 Game Configuration
-
-To integrate head tracking and telemetry with **F1 2020** (and other Codemasters F1 titles):
-
-### 1. In-Game Telemetry Configuration
-
-Navigate to the game settings menu:
-`Game Options` -> `Settings` -> `Telemetry Settings`
-
-Configure the parameters as follows:
-
-| Setting | Value | Description |
-|---|---|---|
-| **UDP Telemetry** | `On` | Enables the game to broadcast and process telemetry data over UDP. |
-| **UDP Broadcast Mode** | `Off` | Disables network-wide broadcast; sends data directly to the local target address. |
-| **UDP IP Address** | `127.0.0.1` | Must match the target IP specified in your script configuration. |
-| **UDP Port** | `20777` | The target telemetry port for F1 2020. |
-| **UDP Send Rate** | `20Hz` or `60Hz` | Determines packet transmission frequency. |
-| **UDP Format** | `2020` | Packet structure version for F1 2020. |
-| **Your Telemetry** | `Restricted` or `Public` | Telemetry visibility settings. |
-
-Below is the corresponding in-game configuration screen:
-
-![F1 2020 Telemetry Settings](screenshoots/f1_telemetry_settings.png)
-
-### 2. Camera Configuration
-
-Head tracking in F1 2020 is designed specifically for cockpit view:
-
-1. Go to `Game Options` -> `Settings` -> `Camera Customisation`.
-2. Select **Cockpit View**.
-3. (Optional) Reduce or disable **Look to Apex** so your physical head rotation fully controls the view without artificial camera offsets.
-
----
-
-## Usage and Controls
-
-Start the tracking script:
-
-```bash
+```powershell
 python main.py
 ```
 
-### Hotkeys and Controls
-
-| Key | Action | Description |
+| Hotkey / Control | Action | Works In-Game? |
 |---|---|---|
-| `C` | Calibrate / Recenter | Sets the current head position as the zero origin point. |
-| `Q` or `ESC` | Exit | Closes camera stream, releases UDP socket, and terminates the application. |
+| **`F9`** | **Calibrate / Recenter** (zeroes head pose & eye gaze center) | Yes (Global Hotkey) |
+| **`F10`** | **Pause / Resume** output transmission | Yes (Global Hotkey) |
+| **`Minimize`** | Minimizes dashboard to Windows taskbar | UI Button |
+| **`Save Profile`** | Persists current sliders, axes, and protocol to `profiles/*.json` | UI Button |
 
 ---
 
-## Configuration Parameters and Tuning
+## Game Setup (F1 2020)
 
-All operational parameters are located at the beginning of [main.py](main.py). Modifying these variables directly adjusts tracking behavior, responsiveness, and networking.
-
-### Network Settings
-
-- **`OPENTRACK_IP`** (default: `"127.0.0.1"`):
-  - **Purpose**: Target IP address where OpenTrack is listening for UDP packets.
-  - **Effect of Change**: If OpenTrack runs on the same PC, leave as `"127.0.0.1"`. If streaming across a dual-PC setup, set this to the local network IP of the gaming PC (e.g., `"192.168.1.50"`). Entering an invalid IP prevents OpenTrack from receiving data.
-
-- **`OPENTRACK_PORT`** (default: `4242`):
-  - **Purpose**: Network port for UDP packet transmission.
-  - **Effect of Change**: Must match the port configured in OpenTrack under `UDP over network` settings. Mismatching ports causes OpenTrack to report zero incoming tracker data.
-
-### Filter and Sensitivity Settings
-
-- **`SMOOTHING`** (default: `0.20`):
-  - **Purpose**: Exponential Moving Average (EMA) smoothing factor (`new_value = alpha * current + (1 - alpha) * previous`).
-  - **Effect of Change**:
-    - **Increasing (0.30 - 0.70)**: Produces lower latency and faster motion response, but increases sensitivity to camera sensor noise and slight micro-jitter.
-    - **Decreasing (0.05 - 0.15)**: Delivers exceptionally smooth camera motion, but introduces noticeable input delay during rapid head turns.
-
-- **`MAP_YAW_SENSITIVE`** (default: `True`):
-  - **Purpose**: Enables non-linear, clamped threshold mapping for the Yaw rotation axis.
-  - **Effect of Change**:
-    - When `True`, small physical head turns within `YAW_LIMIT` are smoothly scaled up to `MAX_YAW_ANGLE`, allowing you to keep your eyes on the monitor while checking mirrors.
-    - When `False`, head motion is multiplied linearly by `YAW_SENSITIVITY`.
-
-- **`YAW_LIMIT`** (default: `8.0`):
-  - **Purpose**: Physical head rotation threshold in degrees for non-linear mapping.
-  - **Effect of Change**: Lowering to `5.0` makes the tracker reach maximum in-game rotation with very little physical head movement. Increasing to `15.0` requires turning your head further.
-
-- **`MAX_YAW_ANGLE`** (default: `80.0`):
-  - **Purpose**: Maximum virtual output angle (in degrees) sent to OpenTrack when the physical yaw reaches `YAW_LIMIT`.
-  - **Effect of Change**: Increasing to `90.0` or `120.0` rotates the in-game driver's view further to the side or rear.
-
-- **`YAW_SENSITIVITY`** (default: `3.5`):
-  - **Purpose**: Linear multiplier used only when `MAP_YAW_SENSITIVE = False`.
-  - **Effect of Change**: Higher values multiply raw rotation angles into larger in-game camera movements.
-
-### Axis Inversion and Enable Flags
-
-- **`INVERT_YAW`**, **`INVERT_PITCH`**, **`INVERT_ROLL`** (default: `True`, `False`, `False`):
-  - **Purpose**: Inverts the rotational direction of individual axes.
-  - **Effect of Change**: Setting `INVERT_YAW = True` ensures that turning your head to the left turns the in-game view to the left when using a mirrored webcam feed. Change to `False` if your in-game view rotates in reverse.
-
-- **`INVERT_X`**, **`INVERT_Y`**, **`INVERT_Z`** (default: `True`, `False`, `False`):
-  - **Purpose**: Inverts the positional translation directions (horizontal, vertical, depth).
-
-- **`USE_YAW`**, **`USE_PITCH`**, **`USE_ROLL`** (default: `True`, `False`, `False`):
-  - **Purpose**: Selective axis output toggles for rotation.
-  - **Effect of Change**: By default, only `USE_YAW` is active for clean mirror checking in cockpit sims. Set `USE_PITCH = True` to enable looking up at the roof or down at dashboard telemetry.
-
-- **`USE_X`**, **`USE_Y`**, **`USE_Z`** (default: `False`, `False`, `False`):
-  - **Purpose**: Selective axis output toggles for translation.
-  - **Effect of Change**: Enable these if you want 6-DOF translation (leaning left/right, leaning closer to windshield). Keep disabled for racing titles where fixed cockpit seating is preferred.
+1. Launch **HeadTrack Studio**, select the **`F1 2020`** profile, look straight at your monitor, and press **`F9`**.
+2. In **Axes & Output**, choose either:
+   - **`Direct FreeTrack (No OpenTrack)`** (uses `NPClient64.dll` directly—no need to open OpenTrack), or
+   - **`OpenTrack UDP (127.0.0.1:4242)`** (launch OpenTrack with Input: `UDP over network` on port `4242`, Output: `freetrack 2.0 Enhanced`, Filter: `Accela`, and click **Start**).
+3. Launch **F1 2020** *after* tracking is active:
+   - Go to **Game Options → Settings** and set your settings level to **Expert**.
+   - Open **Graphics / Display Settings** (or **Eye and Head Tracking**) and set **TrackIR / Head Tracking** to **Enabled**.
+   - On track, switch to **Cockpit View** (head tracking is disabled in TV Pod / Chase cameras) and optionally set **Look to Apex** to `0`.
 
 ---
 
-## Troubleshooting and Common Issues
+## Tuning & Configuration
 
-### 1. `ZeroDivisionError: float division by zero`
-- **Cause**: Frame delta calculation (`curr_time - prev_time`) evaluated to zero on extremely fast loop iterations or during initial startup.
-- **Solution**: Ensure you are using the updated `main.py` where delta calculation is guarded with `time_diff > 0` validation.
+### Response Curve & Sensitivity (`Tuning & Curve`)
+- **`Deadzone (deg)`**: Center angle range ignored to keep the camera rock-solid on straights.
+- **`Yaw Limit (deg)`**: Physical head angle that reaches `Max Game Angle`. Lower values (`6°–10°`) turn the in-game camera faster with less head movement; higher values (`14°–25°`) give wider, gentler control.
+- **`Max Game Angle (deg)`**: Maximum virtual angle sent to the game.
+- **`Curve Exponent`**: `1.0` is linear; `> 1.0` (e.g. `1.5`) gives fine precision near center and faster rotation near the edges.
 
-### 2. Camera Window Does Not Open / `Camera image error`
-- **Cause**: Webcam is already in use by another program (Discord, Zoom, OBS, Windows Camera App) or the wrong camera device index is selected.
-- **Solution**:
-  - Close all background applications accessing the camera.
-  - In `main.py`, modify line 72 from `cv2.VideoCapture(0)` to `cv2.VideoCapture(1)` or `cv2.VideoCapture(2)` to select external USB webcams.
+### Adaptive One-Euro Filter (`Tuning & Curve`)
+- **`Min Cutoff (Hz)`**: Controls smoothing at rest. Lower (`0.5–0.8`) = less jitter; higher = rawer response.
+- **`Beta (Speed)`**: Controls lag reduction during fast head turns. Higher = faster snap on sudden turns.
 
-### 3. OpenTrack Receives No Data / Octopus Does Not Move
-- **Cause**: Port mismatch, OpenTrack not running, or firewall blocking UDP packets.
-- **Solution**:
-  - Verify OpenTrack Input is set to `UDP over network`.
-  - Click the wrench icon next to Input and verify the port is set to `4242`.
-  - Press the **Start** button in OpenTrack before launching `main.py`.
-  - Ensure Windows Defender Firewall allows UDP loopback communication on port `4242`.
+### Eye Gaze Assist (`Tuning & Curve`)
+- **`Enable Eye Gaze Assist`**: Toggles hybrid iris-based mirror glance assist.
+- **`Gaze Max Angle (deg)`**: Maximum additional yaw angle added when looking toward the screen edges.
+- **`Gaze Deadzone`**: Center screen region where eye gaze has zero effect (prevents unwanted camera movement when glancing at HUD elements).
 
-### 4. Head Motion is Inverted (Turning Left Looks Right)
-- **Cause**: Direction inversion mismatch between camera projection and game mapping.
-- **Solution**:
-  - In `main.py`, toggle `INVERT_YAW` from `True` to `False` (or vice versa).
-  - Alternatively, open OpenTrack -> `Mapping` -> check or uncheck `Invert` for the Yaw axis.
+---
 
-### 5. In-Game View is Off-Center or Crooked on Startup
-- **Cause**: The head tracker initialized while looking away from the center of the monitor.
-- **Solution**: Look directly at the center of your screen in your normal driving position and press the `C` key on your keyboard to zero the calibration offset.
+## Running Tests
 
-### 6. Shaky Tracking or High Jitter
-- **Cause**: Poor ambient lighting or smoothing parameter set too aggressively.
-- **Solution**:
-  - Improve lighting in front of your face (avoid strong backlighting behind your head).
-  - In `main.py`, lower `SMOOTHING` to `0.10` or `0.15`.
-  - In OpenTrack, set Filter to `Accela` with a moderate smoothing curve.
+Run the unit test suite (`OneEuroFilter`, `ResponseCurve`, `EyeGazeEstimator` with blink freeze, `ProfileManager`, `OpenTrackClient`, `FreeTrackClient`, and `LatencyProfiler`):
 
-### 7. Game Does Not React to Head Movements
-- **Cause**: Incorrect OpenTrack output protocol or incompatible camera perspective.
-- **Solution**:
-  - In OpenTrack, set Output to `freetrack 2.0 Enhanced`.
-  - In F1 2020 / Assetto Corsa, switch to **Cockpit Camera View** (TrackIR is only active in cockpit/driver perspective).
+```powershell
+pytest -v
+```
+
+---
+
+## Troubleshooting
+
+- **In-game camera does not turn (F1 2020)**: Ensure **TrackIR / Head Tracking** is set to **Enabled** in F1 2020's **Expert** display settings, you are in **Cockpit View**, and tracking was started *before* launching the game. If needed, run OpenTrack as Administrator.
+- **Camera error / blank feed**: Close other apps using the webcam (OBS, Discord, Zoom, Windows Camera).
+- **Off-center view**: Look straight at the center of your monitor and press **`F9`** at any time—even mid-race.
 
 ---
 
@@ -283,8 +190,4 @@ This project is licensed under the MIT License. See the LICENSE file for details
 
 ## Contact
 
-For inquiries, feedback, or support, contact me:
-
 - **Email**: [sametbilal34@gmail.com](mailto:sametbilal34@gmail.com)
-
-
